@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="hi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EV CAN Logger</title>
+<style>
+:root{color-scheme:light;--bg:#fff;--fg:#111;--line:#ccc}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#111;--fg:#eee;--line:#444}}
+body{font-family:sans-serif;background:var(--bg);color:var(--fg);margin:12px}
+button,select{font-size:16px;padding:10px;margin:0 4px 8px 0}
+table{width:100%;border-collapse:collapse;font:13px monospace}
+td,th{border-bottom:1px solid var(--line);padding:4px;text-align:left}
+</style></head><body>
+<h2>EV CAN Logger</h2>
+<select id="speed"><option value="3">500 kbps</option><option value="5">250 kbps</option><option value="7">125 kbps</option><option value="1">1 Mbps</option></select>
+<button id="con">Connect</button><button id="stop">Stop</button><button id="save">Save CSV</button><button id="demo">Demo</button>
+<p id="st">Adapter jodkar Connect dabayein.</p>
+<table><thead><tr><th>ID</th><th>Data</th><th>Count</th></tr></thead><tbody id="tb"></tbody></table>
+<script>
+const $=i=>document.getElementById(i);
+let dev,port,reader,timer,run=0,buf=[],log=['time,id,data'],rows={};
+const say=t=>$('st').textContent=t;
+
+function config(){
+  const c=new Uint8Array(20);
+  c.set([0xAA,0x55,0x12,+$('speed').value,1]);
+  c[13]=2; c[14]=1; // mode 2 = silent (sirf sunta hai)
+  c[19]=c.slice(2,19).reduce((a,b)=>a+b,0)&255;
+  return c;
+}
+function add(id,data){
+  log.push(Date.now()+','+id+','+data);
+  let r=rows[id];
+  if(!r){
+    const tr=$('tb').insertRow();
+    r=rows[id]={n:0,cells:[0,1,2].map(()=>tr.insertCell())};
+    r.cells[0].textContent=id;
+  }
+  r.cells[1].textContent=data;
+  r.cells[2].textContent=++r.n;
+}
+// Frame: AA, type, ID (2 ya 4 byte), data, 55
+function feed(bytes){
+  buf.push(...bytes);
+  let i=0;
+  while(buf.length-i>=2){
+    const t=buf[i+1];
+    if(buf[i]!==0xAA||(t&0xC0)!==0xC0||(t&15)>8){i++;continue}
+    const n=t&0x20?4:2, d=t&0x10?0:t&15, len=3+n+d;
+    if(buf.length-i<len)break;
+    if(buf[i+len-1]!==0x55){i++;continue}
+    let id=0;
+    for(let k=n-1;k>=0;k--)id=id*256+buf[i+2+k];
+    add(id.toString(16).toUpperCase(),buf.slice(i+2+n,i+2+n+d).map(x=>x.toString(16).padStart(2,'0').toUpperCase()).join(' '));
+    i+=len;
+  }
+  buf=buf.slice(i);
+}
+async function stop(){
+  run++; clearInterval(timer);
+  try{if(reader){await reader.cancel();reader.releaseLock()}}catch(e){}
+  try{if(port)await port.close()}catch(e){}
+  try{if(dev)await dev.close()}catch(e){}
+  dev=port=reader=null; buf=[];
+}
+// Phone: WebUSB se CH340 chip ko 2,000,000 baud par chalana
+async function usbConnect(){
+  const d=await navigator.usb.requestDevice({filters:[{vendorId:0x1a86}]});
+  await d.open();
+  if(!d.configuration)await d.selectConfiguration(1);
+  await d.claimInterface(0);
+  const eps=d.configuration.interfaces[0].alternate.endpoints;
+  const ep=dir=>eps.find(e=>e.type==='bulk'&&e.direction===dir).endpointNumber;
+  const ctl=(request,value,index)=>d.controlTransferOut({requestType:'vendor',recipient:'device',request,value,index});
+  await ctl(0xA1,0,0);
+  await ctl(0x9A,0x1312,0xFD83); // 2 Mbaud
+  await ctl(0x9A,0x2518,0x00C3); // 8N1
+  await ctl(0xA4,0xFF9F,0);
+  await d.transferOut(ep('out'),config());
+  dev=d;
+  const me=run, inp=ep('in');
+  (async()=>{
+    try{
+      while(me===run){
+        const r=await d.transferIn(inp,64);
+        if(r.data&&me===run)feed(new Uint8Array(r.data.buffer));
+      }
+    }catch(e){if(me===run)say('Read error: '+e.message)}
+  })();
+}
+// Computer: Web Serial
+async function serialConnect(){
+  port=await navigator.serial.requestPort();
+  await port.open({baudRate:2000000});
+  const w=port.writable.getWriter();
+  await w.write(config()); w.releaseLock();
+  reader=port.readable.getReader();
+  const me=run, rd=reader;
+  (async()=>{
+    try{
+      while(me===run){
+        const{value,done}=await rd.read();
+        if(done)break;
+        feed(value);
+      }
+    }catch(e){if(me===run)say('Read error: '+e.message)}
+  })();
+}
+$('con').onclick=async()=>{
+  await stop();
+  const phone=/Android/i.test(navigator.userAgent);
+  try{
+    if(phone&&navigator.usb)await usbConnect();
+    else if(navigator.serial)await serialConnect();
+    else return say('Yeh browser support nahi karta. Chrome use karein.');
+    say('Connected (silent mode). Data ka intezaar...');
+  }catch(e){say('Error: '+e.message)}
+};
+$('stop').onclick=async()=>{await stop();say('Stopped')};
+$('demo').onclick=async()=>{
+  await stop(); say('DEMO: nakli data, gaadi ka nahi');
+  timer=setInterval(()=>feed([0xAA,0xC8,0x23,0x01,...Array.from({length:8},()=>Math.random()*256|0),0x55]),500);
+};
+$('save').onclick=()=>{
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([log.join('\n')],{type:'text/csv'}));
+  a.download='can_log.csv'; a.click();
+};
+</script></body></html>
